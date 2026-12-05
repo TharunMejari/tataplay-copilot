@@ -12,13 +12,12 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
 import mock_llm
-from llm_client import STATS, call_llm, reset_stats
+from llm_client import STATS, llm_fn, reset_stats
 from report_utils import Report
 
 RAW = os.path.join("data", "raw")
 OUT = "outputs"
 LABELS = ["billing", "signal", "plan_change", "cancellation"]
-ROLES = {"system": "system", "human": "user", "ai": "assistant"}
 
 WEAK = "TICKET CLASSIFIER. Classify the ticket."
 STRONG = ("TICKET CLASSIFIER. You are a customer-support triage specialist for a DTH television provider.\n"
@@ -32,12 +31,6 @@ def few_shot_prompt(examples):
     """Return the strong prompt followed by every example as 'Ticket: <text>' newline 'Label: <label>'."""
     shots = "\n\n".join(f"Ticket: {t}\nLabel: {l}" for t, l in zip(examples["text"], examples["label"]))
     return f"{STRONG}\n\nExamples:\n\n{shots}"
-
-
-def llm_fn(prompt_value):
-    """Turn a LangChain prompt value into chat messages (system/user/assistant) and return call_llm's reply text."""
-    messages = [{"role": ROLES[m.type], "content": m.content} for m in prompt_value.to_messages()]
-    return call_llm(messages)
 
 
 def build_chain(system_text):

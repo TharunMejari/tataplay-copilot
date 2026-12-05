@@ -115,3 +115,16 @@ def call_llm(messages, temperature=0.0, max_tokens=300, *, url=None, token=None)
             time.sleep(BASE_DELAY * 2 ** attempt)
             continue
         raise LLMError(status, _error_message(resp))
+
+
+ROLES = {"system": "system", "human": "user", "ai": "assistant"}
+
+
+def messages_from_prompt(prompt_value):
+    """Turn a LangChain prompt value into chat-API messages, mapping system/human/ai to system/user/assistant."""
+    return [{"role": ROLES[m.type], "content": m.content} for m in prompt_value.to_messages()]
+
+
+def llm_fn(prompt_value):
+    """Plain function for a LangChain pipe: send the prompt value's messages through call_llm and return the text."""
+    return call_llm(messages_from_prompt(prompt_value))
