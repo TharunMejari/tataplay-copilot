@@ -1,17 +1,19 @@
-"""Part B: churn prediction you can trust (tasks 1-4: framing, split, leakage, preprocessing, baselines).
+"""Part B: churn prediction you can trust (tasks 1-7: framing, split, leakage, preprocessing, baselines,
+cross-validated tuning, cost-based threshold + single test evaluation, explanation and persistence).
 
 Run from the repo root (after part_a_clean.py):  python part_b_churn.py
 Order of data use: train (fit everything) -> validation (compare models) -> test (touched once, at the very end).
 """
 import os
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier
 
@@ -19,9 +21,13 @@ from features import CATEGORICAL, LEAKY, NUMERIC, TARGET, build_feature_table, b
 from report_utils import Report
 
 CLEAN = os.path.join("data", "clean")
+OUT = "outputs"
 SEED = 42
 TOL = 0.03
 COST_FN, COST_FP = 1200, 300          # missed churner (lost revenue) / needless retention offer
+X_COLS = NUMERIC + CATEGORICAL
+THRESHOLDS = np.round(np.arange(0.10, 0.90 + 1e-9, 0.05), 2)   # 0.10 .. 0.90; np.round removes float drift
+NAMES = {"lr": "logistic regression", "rf": "random forest"}
 
 
 def load_table():
@@ -207,8 +213,247 @@ def task4_models(rep, train, val):
           "or penalty, so left unchecked it keeps splitting until tiny leaves fit individual training rows.")
 
 
+def cost_of(y_true, y_pred):
+    """Business cost of a set of decisions: INR 1,200 per missed churner + INR 300 per needless offer."""
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    return int(COST_FN * fn + COST_FP * fp)
+
+
+def task5_tune(rep, train):
+    """Task 5: GridSearchCV(scoring='f1') with StratifiedKFold(5) on the training rows only."""
+    rep.h("Task 5 - Tuning with cross-validation (training rows only)")
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+    Xtr, ytr = train[X_COLS], train[TARGET]
+    grids = {
+        "lr": (make_pipeline(LogisticRegression(max_iter=1000)), {"model__C": [0.01, 0.1, 1, 10, 100]}),
+        "rf": (make_pipeline(RandomForestClassifier(random_state=SEED)),
+               {"model__n_estimators": [50, 100, 150], "model__max_depth": [3, 4, 5, 6, 8],
+                "model__max_features": [3, 4, 5]}),
+    }
+    searches, rows = {}, []
+    for key, (pipe, grid) in grids.items():
+        gs = GridSearchCV(pipe, grid, scoring="f1", cv=cv, n_jobs=-1).fit(Xtr, ytr)
+        searches[key] = gs
+        n_comb = len(gs.cv_results_["params"])
+        i = gs.best_index_
+        best = {k.replace("model__", ""): v for k, v in gs.best_params_.items()}
+        rows.append((NAMES[key], n_comb, n_comb * cv.get_n_splits(),
+                     ", ".join(f"{k}={v}" for k, v in sorted(best.items())),
+                     round(gs.best_score_, 3), round(float(gs.cv_results_["std_test_score"][i]), 3)))
+    rep.table(pd.DataFrame(rows, columns=["model", "combinations", "fits (x5 folds)", "best parameters",
+                                          "best mean CV F1", "CV F1 std"]))
+
+    lr_res = pd.DataFrame({"C": searches["lr"].cv_results_["param_model__C"].astype(float),
+                           "mean CV F1": searches["lr"].cv_results_["mean_test_score"].round(3),
+                           "std": searches["lr"].cv_results_["std_test_score"].round(3)})
+    rep.h("Logistic regression: every C", 3)
+    rep.table(lr_res)
+
+    lr, rf = searches["lr"], searches["rf"]
+    lr_std = float(lr.cv_results_["std_test_score"][lr.best_index_])
+    rf_std = float(rf.cv_results_["std_test_score"][rf.best_index_])
+    rep.h("Checks", 3)
+    rep.check("LR combinations", len(lr.cv_results_["params"]), 5)
+    rep.check("LR best C", float(lr.best_params_["model__C"]), 100.0)
+    rep.check("LR best mean CV F1", round(lr.best_score_, 3), 0.507, TOL)
+    rep.check("LR CV F1 std", round(lr_std, 3), 0.035, TOL)
+    rep.check("LR: every C >= 0.1 within 0.01 of best",
+              bool((lr_res.loc[lr_res["C"] >= 0.1, "mean CV F1"] >= lr.best_score_ - 0.01 - 1e-9).all()), True)
+    rep.check("RF combinations", len(rf.cv_results_["params"]), 45)
+    rep.check("RF fits", len(rf.cv_results_["params"]) * cv.get_n_splits(), 225)
+    rep.check("RF best max_depth", int(rf.best_params_["model__max_depth"]), 8)
+    rep.check("RF best max_features", int(rf.best_params_["model__max_features"]), 5)
+    rep.check("RF best n_estimators", int(rf.best_params_["model__n_estimators"]), 100)
+    rep.check("RF best mean CV F1", round(rf.best_score_, 3), 0.434, TOL)
+    rep.check("RF CV F1 std", round(rf_std, 3), 0.060, TOL)
+
+    steady, other = ("logistic regression", "random forest") if lr_std < rf_std else ("random forest", "logistic regression")
+    rep.p(f"The **{steady}** is the more consistent model across folds (CV F1 std {min(lr_std, rf_std):.3f} versus "
+          f"{max(lr_std, rf_std):.3f} for the {other}). This matters because each fold is a different sample of "
+          "subscribers, so a small spread means the score we expect on next month's subscribers is predictable; a "
+          "large spread means a single lucky or unlucky split could have made the model look better or worse than "
+          "it really is, and a hyper-parameter choice made on such noisy scores is less trustworthy. Note that the "
+          "F1 here uses the default 0.5 cut-off; task 6 replaces it with a cost-based threshold.")
+    return {k: gs.best_estimator_ for k, gs in searches.items()}
+
+
+def task6_threshold_and_test(rep, models, val, test):
+    """Task 6: choose each model's threshold by cost on VALIDATION, then evaluate once on TEST; select by val cost."""
+    rep.h("Task 6 - Cost-based alert threshold (validation), then a single test evaluation")
+    yva = val[TARGET].to_numpy()
+    curve = pd.DataFrame({"threshold": THRESHOLDS})
+    chosen = {}
+    for key, pipe in models.items():
+        p = pipe.predict_proba(val[X_COLS])[:, 1]
+        curve[f"{NAMES[key]} val cost (INR)"] = [cost_of(yva, (p >= t).astype(int)) for t in THRESHOLDS]
+        col = curve[f"{NAMES[key]} val cost (INR)"]
+        i = int(col.idxmin())                       # first (lowest) threshold among ties
+        chosen[key] = (float(curve.loc[i, "threshold"]), int(col[i]))
+    rep.p("Cost = 1,200 x missed churners + 300 x needless offers, on the 480 validation subscribers; a subscriber "
+          "is flagged when churn probability >= threshold.")
+    rep.table(curve)
+    for key, ref_t, ref_c in (("rf", 0.30, 51900), ("lr", 0.20, 56400)):
+        rep.check(f"{NAMES[key]} cheapest val threshold", chosen[key][0], ref_t, 0.10)
+        rep.check(f"{NAMES[key]} val cost at that threshold (INR)", chosen[key][1], ref_c, 5000)
+
+    # ---- only now: each model with its own validation threshold, applied to the test set once
+    rep.h("Test set (touched once, thresholds fixed from validation)", 3)
+    yte = test[TARGET].to_numpy()
+    n_churn = int(yte.sum())
+    no_action, offer_all = COST_FN * n_churn, COST_FP * int(len(yte) - n_churn)
+    rows, test_res = [], {}
+    for key in ("rf", "lr"):
+        t = chosen[key][0]
+        pred = (models[key].predict_proba(test[X_COLS])[:, 1] >= t).astype(int)
+        tn, fp, fn, tp = (int(v) for v in confusion_matrix(yte, pred, labels=[0, 1]).ravel())
+        s = churn_scores(yte, pred)
+        c = cost_of(yte, pred)
+        test_res[key] = dict(tn=tn, fp=fp, fn=fn, tp=tp, precision=s["precision"], recall=s["recall"], f1=s["f1"], cost=c)
+        rows.append((f"{NAMES[key]} @ {t:.2f}", tn, fp, fn, tp, round(s["precision"], 3), round(s["recall"], 3),
+                     round(s["f1"], 3), f"{c:,}", f"{100 * c / no_action:.0f}%"))
+    rows.append(("no action (flag nobody)", len(yte) - n_churn, 0, n_churn, 0, "-", 0.0, 0.0, f"{no_action:,}", "100%"))
+    rows.append(("offer everybody", 0, len(yte) - n_churn, 0, n_churn, round(n_churn / len(yte), 3), 1.0,
+                 round(2 * n_churn / (len(yte) + n_churn), 3), f"{offer_all:,}", f"{100 * offer_all / no_action:.0f}%"))
+    rep.table(pd.DataFrame(rows, columns=["policy", "TN", "FP", "FN", "TP", "precision", "recall", "F1",
+                                          "cost (INR)", "% of no-action"]))
+    rep.check("test churners", n_churn, 103)
+    rep.check("no-action cost (INR)", no_action, 123600)
+    rep.check("offer-everybody cost (INR)", offer_all, 113100)
+    refs = {"rf": dict(tn=311, fp=66, fn=29, tp=74, precision=0.529, recall=0.718, f1=0.609, cost=54600),
+            "lr": dict(tn=275, fp=102, fn=17, tp=86, precision=0.457, recall=0.835, f1=0.591, cost=51000)}
+    for key, ref in refs.items():
+        r = test_res[key]
+        for k in ("tn", "fp", "fn", "tp"):
+            rep.check(f"{NAMES[key]} test {k.upper()} (+-15%)", r[k], ref[k], round(0.15 * ref[k], 1))
+        for k in ("precision", "recall", "f1"):
+            rep.check(f"{NAMES[key]} test {k}", round(r[k], 3), ref[k], TOL)
+        rep.check(f"{NAMES[key]} test cost (INR)", r["cost"], ref["cost"], 5000)
+
+    # ---- selection by VALIDATION cost only
+    sel = min(chosen, key=lambda k: chosen[k][1])
+    other = "lr" if sel == "rf" else "rf"
+    rep.h("Model selection (by validation cost)", 3)
+    rep.p(f"Selected: **{NAMES[sel]}** with threshold **{chosen[sel][0]:.2f}** "
+          f"(validation cost INR {chosen[sel][1]:,} versus INR {chosen[other][1]:,} for the {NAMES[other]} at "
+          f"{chosen[other][0]:.2f}).")
+    if sel == "rf":
+        why = ("The random forest is chosen because it had the lower cost on the validation set, which is the only "
+               "data we allowed ourselves to compare models on; the test result was not used for this choice. Its "
+               "price is explainability: the retention desk cannot read a single formula from 100 trees, so we "
+               "explain it with feature importances (task 7) and back that up with the logistic-regression signs, "
+               "which point the same way (more support calls and failed recharges raise risk, longer tenure lowers "
+               "it). The logistic regression would be easier to defend line by line, but on validation it cost more "
+               "and the two curves are close, so we take the cheaper model and keep the linear model as the "
+               "plain-language explanation for agents.")
+    else:
+        why = ("The logistic regression is chosen because it had the lower cost on the validation set, which is the "
+               "only data we allowed ourselves to compare models on; the test result was not used for this choice. "
+               "It is also the easier model to hand to the retention desk: each coefficient says in which direction "
+               "and how strongly a fact such as support calls or tenure moves the risk, so an agent can tell a "
+               "subscriber why they were called. The random forest captures interactions the linear model misses, "
+               "but it did not repay that complexity in validation cost, so the simpler, explainable model wins.")
+    rep.p(why)
+    if test_res[other]["cost"] < test_res[sel]["cost"]:
+        rep.p(f"On the test set the {NAMES[other]} happens to be cheaper (INR {test_res[other]['cost']:,} versus "
+              f"INR {test_res[sel]['cost']:,}). We do not switch: choosing a model because of its test result would "
+              "turn the test set into a second validation set, and its estimate would no longer be unbiased. Both "
+              "models are well under the 60%-of-no-action bar.")
+    print(f"selected model: {NAMES[sel]} | threshold {chosen[sel][0]:.2f} | val cost INR {chosen[sel][1]:,}")
+    r = test_res[sel]
+    limit = round(0.60 * no_action)
+    rep.check("selected test cost <= 60% of no-action (INR)", bool(r["cost"] <= limit), True)
+    rep.check("selected test recall >= 0.55", bool(r["recall"] >= 0.55), True)
+    rep.check("selected test F1 >= 0.50", bool(r["f1"] >= 0.50), True)
+    assert limit == 74160 and r["cost"] <= limit, f"selected test cost {r['cost']} exceeds {limit}"
+    assert r["recall"] >= 0.55, f"selected recall {r['recall']:.3f} < 0.55"
+    assert r["f1"] >= 0.50, f"selected F1 {r['f1']:.3f} < 0.50"
+    return sel, chosen[sel][0]
+
+
+def task7_explain_persist(rep, models, sel, threshold, test):
+    """Task 7: importances and coefficient signs, joblib round-trip, test_scores.csv, leakage statement."""
+    rep.h("Task 7 - Explain, persist and score")
+
+    rep.h("(a) Random forest: top 5 feature importances", 3)
+    rf = models["rf"]
+    names = rf.named_steps["prep"].get_feature_names_out()
+    imp = pd.Series(rf.named_steps["model"].feature_importances_, index=names).sort_values(ascending=False)
+    readings = {
+        "num__support_calls_90d": "Repeated calls to support are the clearest sign of a frustrated subscriber about to leave.",
+        "num__recency_days": "The longer since the last successful recharge, the more the subscriber has already drifted away.",
+        "num__tenure_months": "New subscribers have not built a habit yet; long-tenured ones rarely leave.",
+        "num__n_failed_6m": "Failed recharges interrupt service and push subscribers to cancel.",
+        "num__hours_watched_per_week": "Heavy viewers get more value from the service and stay.",
+        "num__hd_hours_per_week": "HD viewing tracks overall engagement, so more of it means lower risk.",
+        "num__sports_hours_per_week": "Sports viewing tracks overall engagement, so more of it means lower risk.",
+        "num__channels_watched": "Watching more channels means more engagement and lower risk.",
+        "num__age": "Age adds a small demographic signal.",
+        "num__monthly_recharge_inr": "The bill size shifts the perceived value for money.",
+        "num__n_success_6m": "More successful recharges mean a steadier paying relationship.",
+        "cat__auto_renew_No": "Without auto-renew every cycle is a fresh decision to leave.",
+        "cat__auto_renew_Yes": "Auto-renew removes the monthly decision point, so it protects against churn.",
+    }
+    top = imp.head(5)
+    rep.table(pd.DataFrame([(n, round(float(v), 3), readings.get(n, "")) for n, v in top.items()],
+                           columns=["feature (get_feature_names_out)", "importance", "business reading"]))
+    rep.check("RF top feature", top.index[0], "num__support_calls_90d")
+    rep.check("RF importance support_calls_90d", round(float(imp["num__support_calls_90d"]), 3), 0.20, TOL)
+    rep.check("RF importance recency_days", round(float(imp["num__recency_days"]), 3), 0.09, TOL)
+    rep.check("RF importance tenure_months", round(float(imp["num__tenure_months"]), 3), 0.08, TOL)
+
+    rep.h("(a) Logistic regression: coefficient signs (standardised numerics)", 3)
+    lr = models["lr"]
+    coef = pd.Series(lr.named_steps["model"].coef_[0], index=lr.named_steps["prep"].get_feature_names_out())
+    show = ["num__support_calls_90d", "num__tenure_months", "num__n_failed_6m", "num__recency_days",
+            "num__hours_watched_per_week", "cat__auto_renew_No"]
+    rep.table(pd.DataFrame([(n, round(float(coef[n]), 3), "+ (raises risk)" if coef[n] > 0 else "- (lowers risk)",
+                             readings.get(n, "")) for n in show],
+                           columns=["feature", "coefficient", "sign", "business reading"]))
+    rep.check("LR coef support_calls_90d", round(float(coef["num__support_calls_90d"]), 2), 1.07, 0.10)
+    rep.check("LR coef tenure_months", round(float(coef["num__tenure_months"]), 2), -0.51, 0.10)
+    rep.check("LR coef n_failed_6m", round(float(coef["num__n_failed_6m"]), 2), 0.21, 0.10)
+    rep.check("LR signs (+, -, +)", (bool(coef["num__support_calls_90d"] > 0), bool(coef["num__tenure_months"] < 0),
+                                     bool(coef["num__n_failed_6m"] > 0)), (True, True, True))
+
+    rep.h("(b) Saved model", 3)
+    os.makedirs(OUT, exist_ok=True)
+    path = os.path.join(OUT, "churn_model.joblib")
+    pipe = models[sel]
+    joblib.dump(pipe, path)
+    reloaded = joblib.load(path)
+    p0 = pipe.predict_proba(test[X_COLS])[:, 1]
+    p1 = reloaded.predict_proba(test[X_COLS])[:, 1]
+    same = bool(np.array_equal(p0, p1) and np.array_equal(p0 >= threshold, p1 >= threshold))
+    assert same, "reloaded model does not reproduce the test predictions"
+    rep.table(pd.DataFrame([("file", "outputs/churn_model.joblib"), ("selected model", NAMES[sel]),
+                            ("alert threshold (chosen on validation)", f"{threshold:.2f}"),
+                            ("flag rule", f"churn_probability >= {threshold:.2f}")], columns=["item", "value"]))
+    rep.check("reloaded model reproduces test probabilities and flags exactly", same, True)
+
+    rep.h("(c) Test scores", 3)
+    scores = pd.DataFrame({"subscriber_id": test["subscriber_id"].to_numpy(), "churn_probability": p0,
+                           "churned": test[TARGET].astype(int).to_numpy()})
+    scores.to_csv(os.path.join(OUT, "test_scores.csv"), index=False)
+    rep.p(f"Wrote `outputs/test_scores.csv` (probabilities from the selected {NAMES[sel]}).")
+    rep.check("test_scores.csv rows", len(scores), 480)
+    rep.check("test_scores.csv columns", ",".join(scores.columns), "subscriber_id,churn_probability,churned")
+
+    rep.h("(d) No test leakage", 3)
+    rep.p("No imputer, scaler, encoder or threshold search saw test rows. Every model is a single Pipeline "
+          "(imputers, scaler and one-hot encoder, then the classifier), so preprocessing is re-learned inside each "
+          "cross-validation fold and on the training rows only; the alert threshold was chosen on the validation "
+          "set; the test set was scored once, at the end, with everything already fixed. The order of use was:\n\n"
+          "1. **Train (1,440 rows)**: fit every pipeline; 5-fold stratified cross-validation and GridSearchCV for "
+          "hyper-parameters; refit the best pipelines on all training rows.\n"
+          "2. **Validation (480 rows)**: leakage experiment, baselines and the tree-depth sweep; predict_proba of "
+          "the tuned models, the cost curve over thresholds 0.10-0.90, the cheapest threshold per model and the "
+          "choice of the final model by validation cost.\n"
+          "3. **Test (480 rows)**: one evaluation of each tuned model at its validation threshold (confusion counts, "
+          "precision, recall, F1, cost), the joblib reload check and `outputs/test_scores.csv`.")
+
+
 def main():
-    """Run Part B tasks 1-4 and write reports/part_b_churn.md."""
+    """Run Part B tasks 1-7 and write reports/part_b_churn.md."""
     rep = Report("part_b_churn", "Part B - Churn prediction you can trust")
     table = load_table()
     train, val, test = split(table)
@@ -218,6 +463,9 @@ def main():
     task2c_leakage(rep, train, val)
     task3_preprocess(rep, train, table)
     task4_models(rep, train, val)
+    models = task5_tune(rep, train)
+    sel, threshold = task6_threshold_and_test(rep, models, val, test)
+    task7_explain_persist(rep, models, sel, threshold, test)
     rep.write()
 
 

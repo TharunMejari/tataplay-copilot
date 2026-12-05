@@ -40,7 +40,7 @@ class Report:
         if tol is None:
             ok = got == ref
         else:
-            ok = abs(float(got) - float(ref)) <= tol
+            ok = abs(float(got) - float(ref)) <= tol + 1e-9      # epsilon absorbs float drift (e.g. 0.4 - 0.3)
         line = f"{label}  got: {_fmt(got)} | ref: {_fmt(ref)}" + ("" if ok else "   <-- MISMATCH")
         print(line)
         if not ok:
