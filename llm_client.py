@@ -128,3 +128,27 @@ def messages_from_prompt(prompt_value):
 def llm_fn(prompt_value):
     """Plain function for a LangChain pipe: send the prompt value's messages through call_llm and return the text."""
     return call_llm(messages_from_prompt(prompt_value))
+
+
+def parse_with_retry(messages, parser, max_retries=2, first_reply=None):
+    """Parse a model reply with a LangChain output parser, sending up to max_retries self-correction retries.
+
+    Each retry appends the failed reply and a "VALIDATION ERROR: <error>" user message and calls the model again.
+    first_reply, if given, is used instead of a first call_llm(messages) (for callers that already ran a chain).
+    Returns (record or None, attempts, first_reply, last_error).
+    """
+    from langchain_core.exceptions import OutputParserException
+
+    reply = call_llm(messages) if first_reply is None else first_reply
+    first_reply, error = reply, None
+    for attempt in range(1, max_retries + 2):
+        try:
+            return parser.parse(reply), attempt, first_reply, None
+        except OutputParserException as e:
+            error = str(e)
+            if attempt == max_retries + 1:
+                break
+            messages = messages + [{"role": "assistant", "content": reply},
+                                   {"role": "user", "content": f"VALIDATION ERROR: {e}"}]
+            reply = call_llm(messages)
+    return None, max_retries + 1, first_reply, error

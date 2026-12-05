@@ -11,13 +11,12 @@ from collections import Counter
 from typing import Literal, Optional
 
 import pandas as pd
-from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field, ValidationError
 
 import mock_llm
-from llm_client import STATS, call_llm, llm_fn, messages_from_prompt, reset_stats
+from llm_client import STATS, llm_fn, messages_from_prompt, parse_with_retry, reset_stats
 from report_utils import Report
 
 RAW = os.path.join("data", "raw")
@@ -78,18 +77,8 @@ def extract(ticket, prompt, draft, parser):
     """Run one ticket with up to MAX_RETRIES self-correction retries; return (status, attempts, record, first_reply)."""
     reply = draft.invoke({"ticket": ticket})                      # prompt | llm_fn
     messages = messages_from_prompt(prompt.invoke({"ticket": ticket}))
-    first_reply = reply
-    for attempt in range(1, MAX_RETRIES + 2):
-        try:
-            record = parser.parse(reply)
-            return "valid", attempt, record, first_reply
-        except OutputParserException as e:
-            if attempt == MAX_RETRIES + 1:
-                break
-            messages = messages + [{"role": "assistant", "content": reply},
-                                   {"role": "user", "content": f"VALIDATION ERROR: {e}"}]
-            reply = call_llm(messages)
-    return "manual_review", MAX_RETRIES + 1, None, first_reply
+    record, attempts, first_reply, _ = parse_with_retry(messages, parser, MAX_RETRIES, first_reply=reply)
+    return ("valid" if record is not None else "manual_review"), attempts, record, first_reply
 
 
 def main():
