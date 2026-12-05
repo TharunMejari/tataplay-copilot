@@ -59,11 +59,13 @@ Embedding function: Chroma's SentenceTransformerEmbeddingFunction with all-MiniL
 
 Run every command from the repository root.
 
-1. Create a virtual environment:
+1. Create a virtual environment with Python 3.11 (the pinned pandas 3.1.1 does not install on older versions):
 
    ```
    python -m venv .venv
    ```
+
+   If `python --version` does not report 3.11, create the environment with the 3.11 interpreter instead: `py -3.11 -m venv .venv` on Windows, or `python3.11 -m venv .venv` on macOS / Linux.
 
 2. Activate it.
    Windows (PowerShell or cmd):
@@ -77,6 +79,8 @@ Run every command from the repository root.
    ```
    source .venv/bin/activate
    ```
+
+   After activation, `python --version` should print Python 3.11.x.
 
 3. Install the pinned libraries (this includes PyTorch, a large download):
 
